@@ -249,7 +249,7 @@ std::unique_ptr<operator_data> sirius_physical_sort_sample::get_next_task_input_
     if (input) {
       auto const& batches =
         dynamic_cast<pipelineable_operator_data const&>(*input).get_data_batches();
-      _input_batches.fetch_add(batches.size(), std::memory_order_relaxed);
+      _layout->add_input_batches(batches.size());
     }
     return input;
   }
@@ -267,7 +267,7 @@ std::unique_ptr<operator_data> sirius_physical_sort_sample::get_next_task_input_
 
   std::vector<std::shared_ptr<::cucascade::data_batch>> input_batch;
   if (auto batch = p->repo->pop_next_data_batch()) {
-    _input_batches.fetch_add(1, std::memory_order_relaxed);
+    _layout->add_input_batches(1);
     input_batch.push_back(std::move(batch));
   }
 
@@ -384,13 +384,11 @@ void sirius_physical_sort_sample::set_boundaries_without_sample(range_sample_sta
     _cross_worker_boundaries
       ? _cross_worker_boundaries->make({{}, 0, _sort_sample_bytes, 1, batch_telemetry()}, stream)
       : sort_boundaries{};
-  _num_partitions           = made.num_partitions;
-  _partition_boundaries     = std::move(made.table);
-  _equal_key_fractions      = std::move(made.equal_key_fractions);
-  stats.num_ranges          = _num_partitions;
-  stats.repeated_boundaries = count_repeated_boundaries(_partition_boundaries.get(), stream);
+  stats.num_ranges          = made.num_partitions;
+  stats.repeated_boundaries = count_repeated_boundaries(made.table.get(), stream);
   stats.split_equal_keys    = equal_key_fractions_enabled();
-  _range_stats              = stats;
+  _layout->set_partitions(
+    made.num_partitions, std::move(made.table), std::move(made.equal_key_fractions), stats);
   _boundary_state.store(BoundaryState::DONE, std::memory_order_release);
 }
 
@@ -433,21 +431,19 @@ void sirius_physical_sort_sample::set_boundaries(sample_summary const& summary,
           {sort_keys_view, summary.bytes, _sort_sample_bytes, sizing.num_parts, batch_telemetry()},
           stream)
       : local_boundaries(sort_keys_view, sizing.num_parts, &space, stream);
-  _num_partitions           = made.num_partitions;
-  _partition_boundaries     = std::move(made.table);
-  _equal_key_fractions      = std::move(made.equal_key_fractions);
   stats.sample_key_rows     = sample_key_rows;
-  stats.num_ranges          = _num_partitions;
-  stats.repeated_boundaries = count_repeated_boundaries(_partition_boundaries.get(), stream);
+  stats.num_ranges          = made.num_partitions;
+  stats.repeated_boundaries = count_repeated_boundaries(made.table.get(), stream);
   stats.split_equal_keys    = equal_key_fractions_enabled();
-  stats.split_boundaries    = static_cast<std::size_t>(
-    std::count_if(_equal_key_fractions.begin(), _equal_key_fractions.end(), [](double fraction) {
+  stats.split_boundaries    = static_cast<std::size_t>(std::count_if(
+    made.equal_key_fractions.begin(), made.equal_key_fractions.end(), [](double fraction) {
       return fraction > 0;
     }));
-  _range_stats = stats;
 
   // sort_partition runs in the same gpu_pipeline_task immediately after execute() returns, so
-  // _partition_boundaries is visible before partition runs.
+  // the layout is ready before partition runs.
+  _layout->set_partitions(
+    made.num_partitions, std::move(made.table), std::move(made.equal_key_fractions), stats);
   _boundary_state.store(BoundaryState::DONE, std::memory_order_release);
 }
 
@@ -511,11 +507,12 @@ std::unique_ptr<operator_data> sirius_physical_sort_sample::execute(const operat
   _key_sample->close();
   _key_sample->clear();
 
-  auto end      = std::chrono::high_resolution_clock::now();
-  auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
+  auto end               = std::chrono::high_resolution_clock::now();
+  auto duration          = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
+  auto const* boundaries = _layout->partition_boundaries();
   SIRIUS_LOG_DEBUG("Sort sample: computed {} partitions with {} boundaries in {:.2f} ms",
-                   _num_partitions,
-                   _partition_boundaries ? _partition_boundaries->num_rows() : 0,
+                   _layout->num_partitions(),
+                   boundaries ? boundaries->num_rows() : 0,
                    duration.count() / 1000.0);
 
   return std::make_unique<pipelineable_operator_data>(input.get_data_batches());

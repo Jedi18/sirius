@@ -1735,7 +1735,7 @@ void wrap_order_by(duckdb::unique_ptr<sirius::op::sirius_physical_operator>& slo
     sample->children.push_back(std::move(key_sample));
 
     auto partition = duckdb::make_uniq<sirius::op::sirius_physical_sort_partition>(order_ptr);
-    partition->set_sample_op(sample_ptr);
+    partition->set_range_layout(sample_ptr->range_layout());
     partition->children.push_back(std::move(sample));
 
     auto merge = duckdb::make_uniq<sirius::op::sirius_physical_merge_sort>(order_ptr);

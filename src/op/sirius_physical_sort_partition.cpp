@@ -21,16 +21,20 @@
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "log/logging.hpp"
 #include "op/cudf_sort_order.hpp"
-#include "op/sirius_physical_sort_sample.hpp"
 #include "sirius/exception.hpp"
 #include "telemetry/nvtx.hpp"
 
+#include <cudf/copying.hpp>
 #include <cudf/search.hpp>
+#include <cudf/table/table.hpp>
+#include <cudf/utilities/error.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <format>
+#include <mutex>
 #include <numeric>
 #include <sstream>
 #include <string>
@@ -77,20 +81,20 @@ std::unique_ptr<operator_data> sirius_physical_sort_partition::execute(
   auto& input               = dynamic_cast<const pipelineable_operator_data&>(input_data);
   const auto& input_batches = input.get_read_only_batches();
 
-  // If no sample operator or only 1 partition, pass through
-  if (!_sample_op || !_sample_op->boundaries_computed() || _sample_op->get_num_partitions() <= 1) {
+  // If no layout, a layout that is not ready or only 1 partition, pass through
+  if (!_layout || !_layout->ready() || _layout->num_partitions() <= 1) {
     SIRIUS_LOG_DEBUG("Sort partition: passthrough ({} batches, {} partitions)",
                      input_batches.size(),
-                     _sample_op ? _sample_op->get_num_partitions() : 1);
+                     _layout ? _layout->num_partitions() : 1);
     return std::make_unique<sort_partition_output>(
       input.get_data_batches(), std::vector<std::size_t>(input.get_data_batches().size(), 0));
   }
 
   auto start            = std::chrono::high_resolution_clock::now();
-  size_t num_parts      = _sample_op->get_num_partitions();
-  auto& boundaries      = _sample_op->get_partition_boundaries();
+  size_t num_parts      = _layout->num_partitions();
+  auto& boundaries      = *_layout->partition_boundaries();
   auto boundaries_view  = boundaries.view();
-  auto const& fractions = _sample_op->get_equal_key_fractions();
+  auto const& fractions = _layout->equal_key_fractions();
   if (!fractions.empty() &&
       boundaries.num_columns() < static_cast<cudf::size_type>(orders.size())) {
     throw internal_exception("Sort partition cannot split equal keys with incomplete boundaries");
@@ -235,7 +239,7 @@ void sirius_physical_sort_partition::sink(const operator_data& output, ::cuda::s
   // Publish the full range count once before any slice becomes visible. Empty ranges retain
   // their indices; merge-sort skips them after the FULL barrier.
   std::call_once(_initialize_partitions, [&] {
-    auto count = _sample_op ? _sample_op->get_num_partitions() : std::size_t{1};
+    auto count = _layout ? _layout->num_partitions() : std::size_t{1};
     {
       std::lock_guard lock(_range_sizes_mutex);
       _range_sizes.resize(count);
@@ -274,8 +278,7 @@ void sirius_physical_sort_partition::on_finalize_operator()
 {
   sirius::log::log_noexcept([&] {
     auto sizes        = get_range_sizes();
-    auto const sample = _sample_op ? _sample_op->get_range_sample_stats()
-                                   : sirius_physical_sort_sample::range_sample_stats{};
+    auto const sample = _layout ? _layout->sample_stats() : sort_range_layout::stats{};
     sizes.resize(std::max(sizes.size(), sample.num_ranges));
     std::vector<std::size_t> rows, bytes;
     rows.reserve(sizes.size());
@@ -321,7 +324,7 @@ void sirius_physical_sort_partition::on_finalize_operator()
       empty,
       rows_total,
       bytes_total,
-      _sample_op ? _sample_op->get_input_batch_count() : 0,
+      _layout ? _layout->input_batches() : 0,
       sample.target_range_bytes,
       sample.estimated_total_bytes,
       sample.est_source,
@@ -348,7 +351,7 @@ void sirius_physical_sort_partition::on_finalize_operator()
     }
     SIRIUS_LOG_DEBUG("Sort range sizes: {}", detail.str());
   });
-  if (_sample_op) { _sample_op->clear_partition_boundaries(); }
+  if (_layout) { _layout->release_partition_boundaries(); }
 }
 
 }  // namespace op
