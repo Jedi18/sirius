@@ -354,8 +354,7 @@ It is used three ways:
   and their ranks still give every worker an equal share; a worker whose range starts inside a
   row counts only its part of that row. A key the sample holds once is cut before its first row,
   with no fraction, when its row stands for at most 1 / `fine_rows_per_range` of a part of the
-  range: a batch is then not searched a second time for the rows equal to it. A sort that keeps
-  equal keys together shares no estimates, and its cuts count every sample row once.
+  range: a batch is then not searched a second time for the rows equal to it.
 
   Each receiver sizes merge partitions for its expected share of the totals using its own byte
   target, even when its scan was empty. It also keeps at least the partition count chosen for its
@@ -363,13 +362,14 @@ It is used three ways:
   can reuse a key for multiple cuts when the expected rows or bytes exceed the merge range
   targets.
 
-  A sort that keeps equal keys in one range gets none of this sizing, and none reaches the
-  boundary hook. Every `ORDER BY` is planned with the split on (`wrap_order_by()`). The only
+  A sort that keeps equal keys in one range gets none of this: its workers share no estimates,
+  its cuts count every sample row once, and its ranges are sized from each worker's own input.
+  None reaches the boundary hook. Every `ORDER BY` is planned with the split on (`wrap_order_by()`). The only
   sort planned with it off is the input of a framed window (`build_window_sort_exchange()`),
   and `distribute_plan()` has no placement for `WINDOW`: it refuses the query at the window,
   before it visits the sort below. It would refuse that sort as well, whose ranges are cut on
-  the partition keys, a prefix of its sort keys. Distributing a window means sizing its sort
-  per worker first.
+  the partition keys, a prefix of its sort keys. Distributing a window means weighting and
+  sizing its sort per worker first.
 
   The boundary work is two tasks, and neither takes a batch:
 
