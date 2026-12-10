@@ -97,6 +97,9 @@ class pending_all_gather {
     std::size_t off_gpu_bytes = 0;
     /// Rows, of the tables whose representation records them.
     std::size_t rows = 0;
+    /// The same rows for each worker, in worker order: 0 for a worker with no table here, or with
+    /// one whose representation records none.
+    std::vector<std::size_t> rows_by_worker;
   };
   [[nodiscard]] held_tables held() const;
 

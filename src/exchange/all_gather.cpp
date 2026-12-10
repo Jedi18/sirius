@@ -195,14 +195,17 @@ pending_all_gather::held_tables pending_all_gather::held() const
     tables = _collector->tables;
   }
   held_tables held;
-  for (auto const& table : tables) {
+  held.rows_by_worker.assign(tables.size(), 0);
+  for (std::size_t from = 0; from < tables.size(); ++from) {
+    auto const& table = tables[from];
     if (!table) { continue; }
     auto const ro   = table->to_read_only();
     auto const size = ro.get_data()->get_size_in_bytes();
     ++held.tables;
     held.bytes += size;
     if (ro.get_current_tier() != cucascade::memory::Tier::GPU) { held.off_gpu_bytes += size; }
-    held.rows += representation_num_rows(ro.get_data()).value_or(0);
+    held.rows_by_worker[from] = representation_num_rows(ro.get_data()).value_or(0);
+    held.rows += held.rows_by_worker[from];
   }
   return held;
 }

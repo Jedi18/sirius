@@ -27,6 +27,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <vector>
 
 namespace cucascade {
@@ -54,16 +55,18 @@ namespace sirius::op {
  *
  * When the request asks to split equal keys, every boundary comes with the fraction of the rows
  * equal to it that precede it, so a key with many rows is cut across the workers and across each
- * worker's partitions. A worker's range of the global sample is then its equal share of it, which
- * may start or end inside the rows of one key, and inside one sample row. Every cut is placed by
- * its rank in the global sample: an exchange boundary at i / workers of it, a worker's own
- * boundaries evenly between the two ends of its range. So a sample with fewer rows than workers,
- * whose boundaries are then one row several times over, still gives every worker an equal share,
- * and a worker whose range starts inside a row counts only its part of that row. A key the sample
- * holds once gets no fraction when the range has fine_rows_per_range sample rows for each part.
- * An equal share of the sample is an equal share of the rows only when the workers read about the
- * same amount: a summary is not sized by what its worker read, so a sample row of a worker that
- * read more stands for more of the input.
+ * worker's partitions. The cuts are then placed by the input rows the global sample stands for,
+ * not by its rows: a summary is not sized by what its worker read, so a row of a worker that read
+ * more stands for more of the input. Each worker's summary stands for the rows of its input,
+ * shared out over the summary's rows (represented_sort_rows() says what an empty worker and one
+ * with a partial estimate stand for). A worker's range is its equal share of those input rows,
+ * which may start or end inside the rows of one key, and inside those of one sample row. An
+ * exchange boundary is at i / workers of them, a worker's own boundaries evenly between the two
+ * ends of its range. So a sample with fewer rows than workers, whose boundaries are then one row
+ * several times over, still gives every worker an equal share, and a worker whose range starts
+ * inside a row counts only its part of that row. A key the sample holds once gets no fraction
+ * when its row stands for at most 1 / fine_rows_per_range of a part of the range. Sample rows
+ * that all stand for as many input rows give the cuts they would give counted one each.
  *
  * No thread waits for another worker: share() sends this worker's summary and returns, and the
  * summaries of the others are kept as they arrive. A query that fails on any worker fails the
@@ -79,11 +82,12 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
   static constexpr std::size_t distributed_summary_rows = 1024;
   //! Sample rows each of a worker's partitions gets from the global sample.
   static constexpr std::size_t summary_rows_per_partition = 32;
-  //! A range whose parts each hold at least this many rows of the global sample is cut before a
-  //! key the sample holds once, with no fraction: the rows equal to such a key are a small part of
-  //! a range, and a cut with no fraction needs no second search of each batch. Half of
-  //! summary_rows_per_partition, since a worker that keeps more partitions than the others gets
-  //! fewer rows for each.
+  //! A range is cut before a key the sample holds once, with no fraction, when that key's row
+  //! stands for at most one part in this many of each part of the range: the rows equal to such a
+  //! key are a small part of a range, and a cut with no fraction needs no second search of each
+  //! batch. With sample rows that all stand for as many input rows, that is a range whose parts
+  //! each hold this many sample rows. Half of summary_rows_per_partition, since a worker that
+  //! keeps more partitions than the others gets fewer rows for each.
   static constexpr std::size_t fine_rows_per_range = summary_rows_per_partition / 2;
   //! Receives the range exchange's boundaries and, for each, the fraction of the rows equal to it
   //! that go to the lower worker; no fractions when every such row goes to the higher one.
@@ -125,9 +129,11 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
   //! What make() will allocate, and nothing it will skip:
   //! - the summaries that landed off the GPU, which it copies to it. Not where the GPU tracks
   //!   reservations per stream: the copy is then charged outside the task's reservation.
-  //! - the merged sample, when more than one worker sent a summary.
+  //! - the merged sample, when more than one worker sent a summary. With the split, each row's
+  //!   number goes through the merge as one more column.
   //! - the range exchange's boundaries. It takes world - 1 rows, so a sample with fewer rows
-  //!   gives a row more than once.
+  //!   gives a row more than once. With the split, so does a row that stands for more input rows
+  //!   than a worker's share.
   //! - this worker's own boundaries, when it keeps more than one partition.
   //! The incoming size may require multiple boundary copies of a sample row.
   [[nodiscard]] std::size_t make_peak_bytes() const override;
@@ -140,12 +146,18 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
   [[nodiscard]] bool holds_gathered_samples() const;
 
  private:
-  //! What make() does with the summaries: sets the range exchange's boundaries and returns this
-  //! worker's, from @p gathered.
+  //! What make() does with the summaries when equal keys stay together: sets the range exchange's
+  //! boundaries and returns this worker's, from @p gathered. Every sample row counts once.
   sort_boundaries boundaries_from(
     std::vector<std::shared_ptr<::cucascade::data_batch>> const& gathered,
-    exchange::input_size expected_input,
     telemetry::batch_telemetry_info const& telemetry,
+    ::cuda::stream_ref stream);
+
+  //! The same when equal keys are split: every sample row counts for the input rows it stands
+  //! for, from each worker's part of @p inputs, and every boundary comes with its fraction.
+  sort_boundaries weighted_boundaries_from(
+    std::vector<std::shared_ptr<::cucascade::data_batch>> const& gathered,
+    std::span<exchange::input_estimate const> inputs,
     ::cuda::stream_ref stream);
 
   std::shared_ptr<exchange::exchange_service> _service;

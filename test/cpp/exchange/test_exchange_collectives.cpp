@@ -966,6 +966,7 @@ TEST_CASE("a pending all-gather counts the rows and bytes it holds, and the byte
     CHECK(held.bytes >= 2 * key_bytes);
     CHECK(held.off_gpu_bytes == 0);
     CHECK(held.rows == 2'000);
+    CHECK(held.rows_by_worker == std::vector<std::size_t>{1'000, 1'000});
   }
 
   SECTION("with none: the peer's table lands on host")
@@ -980,6 +981,7 @@ TEST_CASE("a pending all-gather counts the rows and bytes it holds, and the byte
     // This worker's own table never left the GPU.
     CHECK(held.off_gpu_bytes < held.bytes);
     CHECK(held.rows == 2'000);
+    CHECK(held.rows_by_worker == std::vector<std::size_t>{1'000, 1'000});
   }
 }
 
@@ -1990,12 +1992,14 @@ TEST_CASE("an empty sort sender partitions its received half of a boundary key",
   }
 }
 
-TEST_CASE("a worker that keeps a disjoint key range retains its local merge partition count",
+TEST_CASE("a worker that read most of the rows retains its local merge partition count",
           "[exchange][collectives]")
 {
   worker_t const world = 4;
   workers c(world);
   constexpr std::size_t target = std::size_t{8} << 30;
+  // What the hooks' callbacks fill before the hooks, which call them.
+  std::vector<std::vector<std::int64_t>> exchange_keys(world);
   std::vector<std::unique_ptr<sirius::op::sample_all_gather_boundaries>> hooks;
   for (worker_t r = 0; r < world; ++r) {
     hooks.push_back(std::make_unique<sirius::op::sample_all_gather_boundaries>(
@@ -2004,8 +2008,9 @@ TEST_CASE("a worker that keeps a disjoint key range retains its local merge part
       *env().gpu,
       std::vector<cudf::order>{cudf::order::ASCENDING},
       std::vector<cudf::null_order>{cudf::null_order::BEFORE},
-      [](auto, auto) {}));
-    // All four summaries are full, so each occupies a quarter of the sorted sample.
+      [&exchange_keys, r](auto made, auto) { exchange_keys[r] = keys_of(*made); }));
+    // All four summaries are full, so each occupies a quarter of the sorted sample: worker 0's
+    // keys are its first 1,024 rows.
     auto const keys        = keys_table(r * 1024, 1, 1024);
     std::size_t const rows = r == 0 ? 3'000'000'000ULL : 200'000'000ULL;
     auto const bytes       = rows * sizeof(std::int64_t);
@@ -2021,11 +2026,17 @@ TEST_CASE("a worker that keeps a disjoint key range retains its local merge part
       CHECK(hooks[r]->make_peak_bytes() >= 3 * world * 1024 * sizeof(std::int64_t));
     }
     auto const made = hooks[r]->make(utils::default_stream());
+    // Worker 0's summary stands for 3 billion of the 3.6 billion rows, so the exchange's three
+    // cuts all fall in its keys, 900 million rows apart: every worker receives as many. Counted
+    // one each, the sample rows put the cuts at keys 1024, 2048 and 3072, and worker 0 kept its
+    // 3 billion rows.
+    CHECK(exchange_keys[r] == std::vector<std::int64_t>{307, 614, 921});
     if (r == 0) {
-      // The mean of 900 million rows needs one range. Worker 0 keeps all three billion.
+      // 900 million rows need one range. Worker 0 keeps the three its own input asked for, cut
+      // from its range of the sample, which ends before key 307.
       REQUIRE(made.num_partitions == 3);
       REQUIRE(made.table != nullptr);
-      CHECK(keys_of(*made.table) == std::vector<std::int64_t>{341, 682});
+      CHECK(keys_of(*made.table) == std::vector<std::int64_t>{102, 204});
     } else {
       CHECK(made.num_partitions == 1);
     }

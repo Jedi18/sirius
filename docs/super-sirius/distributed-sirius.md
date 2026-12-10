@@ -326,31 +326,42 @@ It is used three ways:
 
   A key with many rows is cut across the workers and across each worker's `SORT_PARTITION`
   ranges, as a sort in one process cuts it across its ranges. Every boundary comes with the
-  fraction of the rows equal to it that precede it in the global sample. The exchange sink sends
-  that fraction of a batch's rows equal to an exchange boundary to the lower worker
-  (`set_range_boundaries()`), so each worker's range of the global sample is its equal share of
-  it, and may start or end inside the rows of one key, or inside one sample row. Every cut is
-  placed by its rank in the sample, not at the sample row its boundary was picked from: an
-  exchange boundary at i / workers of the sample, a worker's own boundaries evenly between the two
-  ends of its range. When the sample has fewer rows than there are workers, several boundaries
-  are one row, and their ranks still give every worker an equal share; a worker whose range
-  starts inside a row counts only its part of that row. A key the sample holds once is cut before
-  its first row, with no fraction, when each part of the range has `fine_rows_per_range` sample
-  rows: a batch is then not searched a second time for the rows equal to it.
-  An equal share of the sample is an equal share of the rows when the workers read about the same
-  amount. A summary is not sized by what its worker read: it has 1024 rows once the worker's
-  sample reached `sort_sample_bytes`, or 32 for each range the worker asked for if that is more.
-  So a sample row of a worker that read more stands for more of the input.
+  fraction of the rows equal to it that precede it. The exchange sink sends that fraction of a
+  batch's rows equal to an exchange boundary to the lower worker (`set_range_boundaries()`).
   Rows equal on every sort key can go to either side of a boundary, so the result is still
   sorted. The split follows `SORT_SAMPLE`'s switch, which the `ORDER BY` planner turns on.
 
-  For a sort that splits equal keys, each sender includes the bytes and rows its input
-  represents in the sample stream's end marker. Each receiver sizes merge partitions for
-  its expected share of those totals using its own byte target, even when its scan was empty.
-  It also keeps at least the partition count chosen for its local input because disjoint key
-  ranges can send all of that input back to it. Query-wide planner estimates, including scan
-  projections derived from planner cardinality, count once across workers. A coarse sample can
-  reuse a key for multiple cuts when the expected rows or bytes exceed the merge range targets.
+  A sort that splits equal keys places its cuts by the input rows the global sample stands for,
+  not by the sample's rows. A summary is not sized by what its worker read: it has 1024 rows once
+  the worker's sample reached `sort_sample_bytes`, or 32 for each range the worker asked for if
+  that is more. Two workers can therefore send as many rows when one read a hundred times the
+  input, and a cut at half of the sample rows would leave one worker nearly all the rows. So each
+  sender includes the bytes and rows its input represents in the sample stream's end marker, and
+  its summary stands for those rows, shared out over the summary's rows
+  (`represented_sort_rows()`):
+
+  - A worker with no input sends no summary and stands for nothing. It still receives its share.
+  - A worker whose input had ended, or that had a runtime estimate of it, stands for those rows.
+  - A worker with a partial estimate knows only the rows it had read. The rows the planner expects
+    for the whole query, beyond what every worker counted, are shared equally among such workers.
+    Query-wide planner estimates, including scan projections derived from planner cardinality,
+    count once across workers.
+
+  Each worker's range is its equal share of those input rows. It may start or end inside the rows
+  of one key, or inside the rows that one sample row stands for: an exchange boundary is at
+  i / workers of the input rows, a worker's own boundaries evenly between the two ends of its
+  range. When the sample has fewer rows than there are workers, several boundaries are one row,
+  and their ranks still give every worker an equal share; a worker whose range starts inside a
+  row counts only its part of that row. A key the sample holds once is cut before its first row,
+  with no fraction, when its row stands for at most 1 / `fine_rows_per_range` of a part of the
+  range: a batch is then not searched a second time for the rows equal to it. A sort that keeps
+  equal keys together shares no estimates, and its cuts count every sample row once.
+
+  Each receiver sizes merge partitions for its expected share of the totals using its own byte
+  target, even when its scan was empty. It also keeps at least the partition count chosen for its
+  local input: an estimate that falls short can still send that input back to it. A coarse sample
+  can reuse a key for multiple cuts when the expected rows or bytes exceed the merge range
+  targets.
 
   A sort that keeps equal keys in one range gets none of this sizing, and none reaches the
   boundary hook. Every `ORDER BY` is planned with the split on (`wrap_order_by()`). The only
@@ -638,7 +649,7 @@ files on two GPU workers and compares each answer with DuckDB's: it needs no tes
 | `[exchange][transport]` | All-to-all on 3 and 4 workers over the loopback fabric; one credit per peer; writes of several frames; shuffled notifications; batch numbers given by the sender; no room; failed writes |
 | `[exchange][operators]` | Hash, range, broadcast, gather, ordered gather (by position when tasks finish out of order), early arrivals, hints, failure; NULL keys to every worker; `VALUES` on worker 0 |
 | `[exchange][byte_range]` | Byte spans tile every file exactly once across workers; one file split in two; balance by bytes |
-| `[exchange][collectives]` | All-gather with and without a wait; distributed `SORT_SAMPLE` on skewed and empty inputs and on a key with many rows, and with a worker that has not shared yet; `SORT_SAMPLE` feeding a range exchange |
+| `[exchange][collectives]` | All-gather with and without a wait; distributed `SORT_SAMPLE` on skewed and empty inputs, on a key with many rows and on workers that read unequal amounts, and with a worker that has not shared yet; `SORT_SAMPLE` feeding a range exchange |
 | `[exchange][planner]` | The plan rewrite: where exchanges go, refusals, the plan-shape check, a worker whose planning fails |
 | `[exchange][distributed_session]` | The session: query numbering, windows tied to queries, connecting, a window that fails to begin |
 | `[planner][one_worker_parity]` | One configured peer plans and runs like none |
